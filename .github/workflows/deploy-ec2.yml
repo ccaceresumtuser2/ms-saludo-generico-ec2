@@ -13,15 +13,22 @@
 #   Variables:
 #     DOCKER_NETWORK (opcional) red Docker compartida; sin ella = red por defecto (bridge)
 #
-# CI: compila, prueba y mide cobertura (también en pull requests).
-# CD: solo en main. Si la nueva versión no arranca, se restaura la anterior.
+# CI: compila, prueba y mide cobertura en main, en las ramas feature/, bugfix/,
+#     release/ y hotfix/, y en los pull requests hacia main.
+# CD: solo con push (o ejecución manual) en main. Si la nueva versión no arranca,
+#     se restaura la anterior.
 # Si el proyecto no tiene Dockerfile, se genera uno estándar.
 
 name: CI/CD Docker a EC2
 
 on:
   push:
-    branches: [main]
+    branches:
+      - main
+      - 'feature/**'
+      - 'bugfix/**'
+      - 'release/**'
+      - 'hotfix/**'
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -173,7 +180,8 @@ jobs:
   deploy:
     name: CD (desplegar en EC2)
     needs: ci
-    if: github.event_name != 'pull_request'
+    # Solo despliega desde main; en las demás ramas y en los PR solo corre el CI
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
