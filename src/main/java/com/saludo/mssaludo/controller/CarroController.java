@@ -1,9 +1,11 @@
 package com.saludo.mssaludo.controller;
 
+import com.saludo.mssaludo.dto.CarroFiltro;
 import com.saludo.mssaludo.dto.CarroRequest;
 import com.saludo.mssaludo.model.Carro;
 import com.saludo.mssaludo.service.CarroService;
 import jakarta.validation.Valid;
+import org.springdoc.core.annotations.ParameterObject;
 import org.springframework.http.HttpStatus;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -27,9 +29,13 @@ public class CarroController {
         this.service = service;
     }
 
+    /**
+     * Lista los carros. Todos los filtros son opcionales; sin filtros devuelve todos.
+     * Ejemplo: /api/carros?marca=toyota&anioMin=2021&precioMax=100000000
+     */
     @GetMapping
-    public List<Carro> listar() {
-        return service.listar();
+    public List<Carro> listar(@ParameterObject CarroFiltro filtro) {
+        return service.filtrar(filtro);
     }
 
     @GetMapping("/{id}")

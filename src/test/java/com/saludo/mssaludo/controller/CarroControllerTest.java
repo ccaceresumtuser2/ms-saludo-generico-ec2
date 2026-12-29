@@ -1,7 +1,9 @@
 package com.saludo.mssaludo.controller;
 
+import com.saludo.mssaludo.dto.CarroFiltro;
 import com.saludo.mssaludo.dto.CarroRequest;
 import com.saludo.mssaludo.exception.CarroNotFoundException;
+import com.saludo.mssaludo.exception.FiltroInvalidoException;
 import com.saludo.mssaludo.model.Carro;
 import com.saludo.mssaludo.service.CarroService;
 import org.junit.jupiter.api.Test;
@@ -57,12 +59,47 @@ class CarroControllerTest {
 
     @Test
     void listarResponde200ConLaLista() throws Exception {
-        when(service.listar()).thenReturn(List.of(carro(1), carro(2)));
+        when(service.filtrar(CarroFiltro.vacio())).thenReturn(List.of(carro(1), carro(2)));
 
         mvc.perform(get("/api/carros"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.length()").value(2))
                 .andExpect(jsonPath("$[0].marca").value("Toyota"));
+    }
+
+    @Test
+    void listarPasaLosFiltrosAlServicio() throws Exception {
+        CarroFiltro esperado = new CarroFiltro("toyota", null, "blanco", 2021, 2024,
+                null, new BigDecimal("100000000"), 50000);
+        when(service.filtrar(esperado)).thenReturn(List.of(carro(1)));
+
+        mvc.perform(get("/api/carros")
+                        .param("marca", "toyota")
+                        .param("color", "blanco")
+                        .param("anioMin", "2021")
+                        .param("anioMax", "2024")
+                        .param("precioMax", "100000000")
+                        .param("kilometrajeMax", "50000"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.length()").value(1));
+    }
+
+    @Test
+    void listarResponde400SiElFiltroEsIncoherente() throws Exception {
+        when(service.filtrar(any(CarroFiltro.class)))
+                .thenThrow(new FiltroInvalidoException("anioMin no puede ser mayor que anioMax"));
+
+        mvc.perform(get("/api/carros").param("anioMin", "2024").param("anioMax", "2020"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.detail").value("anioMin no puede ser mayor que anioMax"));
+    }
+
+    @Test
+    void listarResponde400SiUnFiltroNumericoNoEsNumero() throws Exception {
+        mvc.perform(get("/api/carros").param("anioMin", "abc"))
+                .andExpect(status().isBadRequest());
+
+        verify(service, never()).filtrar(any());
     }
 
     @Test

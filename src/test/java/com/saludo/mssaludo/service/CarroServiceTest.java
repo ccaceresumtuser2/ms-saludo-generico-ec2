@@ -1,11 +1,16 @@
 package com.saludo.mssaludo.service;
 
+import com.saludo.mssaludo.dto.CarroFiltro;
 import com.saludo.mssaludo.dto.CarroRequest;
 import com.saludo.mssaludo.exception.CarroNotFoundException;
+import com.saludo.mssaludo.exception.FiltroInvalidoException;
 import com.saludo.mssaludo.model.Carro;
 import com.saludo.mssaludo.repository.CarroRepository;
 import org.junit.jupiter.api.Test;
+import org.springframework.data.domain.Sort;
+import org.springframework.data.jpa.domain.Specification;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.ArgumentMatchers;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
@@ -52,6 +57,34 @@ class CarroServiceTest {
         when(repository.findAll()).thenReturn(List.of(carro(1), carro(2)));
 
         assertThat(service.listar()).hasSize(2);
+    }
+
+    @Test
+    void filtrarConsultaElRepositorioConLosFiltros() {
+        when(repository.findAll(ArgumentMatchers.<Specification<Carro>>any(), any(Sort.class))).thenReturn(List.of(carro(1)));
+
+        assertThat(service.filtrar(new CarroFiltro("toyota", null, null, 2020, 2024, null, null, null)))
+                .hasSize(1);
+    }
+
+    @Test
+    void filtrarRechazaAnioMinMayorQueAnioMax() {
+        CarroFiltro filtro = new CarroFiltro(null, null, null, 2024, 2020, null, null, null);
+
+        assertThatThrownBy(() -> service.filtrar(filtro))
+                .isInstanceOf(FiltroInvalidoException.class)
+                .hasMessageContaining("anioMin");
+        verify(repository, never()).findAll(ArgumentMatchers.<Specification<Carro>>any(), any(Sort.class));
+    }
+
+    @Test
+    void filtrarRechazaPrecioMinMayorQuePrecioMax() {
+        CarroFiltro filtro = new CarroFiltro(null, null, null, null, null,
+                new BigDecimal("200"), new BigDecimal("100"), null);
+
+        assertThatThrownBy(() -> service.filtrar(filtro))
+                .isInstanceOf(FiltroInvalidoException.class)
+                .hasMessageContaining("precioMin");
     }
 
     @Test
@@ -121,6 +154,6 @@ class CarroServiceTest {
         when(repository.findById(99)).thenReturn(Optional.empty());
 
         assertThatThrownBy(() -> service.eliminar(99)).isInstanceOf(CarroNotFoundException.class);
-        verify(repository, never()).delete(any());
+        verify(repository, never()).delete(any(Carro.class));
     }
 }
