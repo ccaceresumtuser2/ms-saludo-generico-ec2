@@ -1,0 +1,388 @@
+# CI/CD genérico: Spring Boot (Maven o Gradle) en Docker sobre una EC2.
+#
+# Para otro microservicio: copia este archivo a .github/workflows/ y ajusta solo
+# el bloque "Configuración" (vacío = valor automático).
+#
+# En GitHub: Settings > Secrets and variables > Actions
+#   Secrets:
+#     EC2_HOST     IP pública o DNS de la instancia
+#     EC2_USER     usuario SSH (ec2-user en Amazon Linux, ubuntu en Ubuntu)
+#     EC2_SSH_KEY  contenido completo de la clave privada .pem
+#     EC2_HOST_KEY clave pública SSH del servidor (en la EC2: cat /etc/ssh/ssh_host_ed25519_key.pub)
+#     APP_ENV      (opcional) variables SECRETAS de la app, una por línea: DB_PASSWORD=...
+#   Variables:
+#     DOCKER_NETWORK (opcional) red Docker compartida; sin ella = red por defecto (bridge)
+#
+# CI: compila, prueba y mide cobertura (también en pull requests).
+# CD: solo en main. Si la nueva versión no arranca, se restaura la anterior.
+# Si el proyecto no tiene Dockerfile, se genera uno estándar.
+
+name: CI/CD Docker a EC2
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # ===================== Configuración =====================
+  CONTAINER_NAME: ms-saludo   # vacío = nombre del repositorio
+  APP_PORT: "8081"            # vacío = server.port de application.properties/yml, o 8080
+  HOST_PORT: ""               # vacío = igual que APP_PORT (debe estar abierto en el Security Group)
+  HEALTH_PATH: /api/hello     # vacío = basta con que la app responda HTTP en "/"
+  HEALTH_TIMEOUT: "120"       # segundos máximos de espera a que la app responda
+  MEMORY_LIMIT: 768m          # vacío = sin límite de memoria
+  JAVA_VERSION: "21"          # vacío = la del pom.xml/build.gradle, o 21
+  JAVA_OPTS: "-XX:MaxRAMPercentage=60 -XX:+UseSerialGC -Xss512k"
+  SKIP_TESTS: "false"         # "true" si los tests necesitan servicios que no hay en GitHub
+  # Red: variable DOCKER_NETWORK del repo; sin ella = red por defecto (bridge)
+  DOCKER_NETWORK: ${{ vars.DOCKER_NETWORK }}
+  # Variables NO secretas de la app (las secretas van en el secret APP_ENV, que gana si se repiten).
+  # Host de la base: con red propia, el nombre del contenedor (mysql8);
+  # con la red por defecto, la IP del host (172.17.0.1).
+  APP_VARS: |
+    DB_URL=jdbc:mysql://${{ vars.DOCKER_NETWORK && 'mysql8' || '172.17.0.1' }}:3306/datos_prueba
+    DB_USER=root
+  # =========================================================
+
+jobs:
+  ci:
+    name: CI (compilar y probar)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # En un PR, un push nuevo cancela la ejecución anterior del mismo PR
+    concurrency:
+      group: ci-${{ github.ref }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    outputs:
+      tool: ${{ steps.cfg.outputs.tool }}
+      java: ${{ steps.cfg.outputs.java }}
+      container: ${{ steps.cfg.outputs.container }}
+      app_port: ${{ steps.cfg.outputs.app_port }}
+      host_port: ${{ steps.cfg.outputs.host_port }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Detectar configuración del proyecto
+        id: cfg
+        run: |
+          if [ -f pom.xml ]; then
+            tool=maven
+            java=$(grep -oPm1 '(?<=<java.version>)[^<]+' pom.xml || true)
+          elif ls build.gradle* >/dev/null 2>&1; then
+            tool=gradle
+            java=$(grep -ohPm1 'JavaLanguageVersion\.of\(\K[0-9]+' build.gradle* || true)
+          else
+            echo "::error::No se encontró pom.xml ni build.gradle"; exit 1
+          fi
+          java=${JAVA_VERSION:-${java:-21}}
+          java=${java#1.}   # 1.8 -> 8
+
+          res=src/main/resources
+          port=$APP_PORT
+          if [ -z "$port" ] && [ -f "$res/application.properties" ]; then
+            port=$(grep -E '^\s*server\.port\s*[=:]' "$res/application.properties" | grep -oE '[0-9]+' | tail -1 || true)
+          fi
+          for y in "$res/application.yml" "$res/application.yaml"; do
+            if [ -z "$port" ] && [ -f "$y" ]; then
+              port=$(grep -E '^\s+port:' "$y" | head -1 | grep -oE '[0-9]+' | tail -1 || true)
+            fi
+          done
+          port=${port:-8080}
+
+          name=${CONTAINER_NAME:-${GITHUB_REPOSITORY#*/}}
+          {
+            echo "tool=$tool"
+            echo "java=$java"
+            echo "container=${name,,}"
+            echo "app_port=$port"
+            echo "host_port=${HOST_PORT:-$port}"
+          } | tee -a "$GITHUB_OUTPUT"
+          echo "Red Docker: ${DOCKER_NETWORK:-por defecto (bridge)}"
+
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
+        with:
+          distribution: temurin
+          java-version: ${{ steps.cfg.outputs.java }}
+          cache: ${{ steps.cfg.outputs.tool }}
+
+      - name: Compilar, probar y empaquetar
+        env:
+          TOOL: ${{ steps.cfg.outputs.tool }}
+        run: |
+          if [ "$SKIP_TESTS" = "true" ]; then skip=true; else skip=false; fi
+          if [ "$TOOL" = maven ]; then
+            mvn=mvn; if [ -f mvnw ]; then chmod +x mvnw; mvn=./mvnw; fi
+            if $skip; then $mvn -B -ntp package -DskipTests; else $mvn -B -ntp verify; fi
+          else
+            chmod +x gradlew
+            if $skip; then ./gradlew build -x test; else ./gradlew build; fi
+          fi
+
+      - name: Resumen de pruebas y cobertura
+        if: always()
+        run: |
+          shopt -s nullglob
+          reportes=(target/surefire-reports/TEST-*.xml build/test-results/test/TEST-*.xml)
+          total=0; fallos=0; errores=0; omitidas=0
+          for f in "${reportes[@]}"; do
+            linea=$(grep -m1 -o '<testsuite [^>]*>' "$f")
+            attr() { echo "$linea" | grep -oP " $1=\"\K[0-9]+" || echo 0; }
+            total=$((total + $(attr tests)))
+            fallos=$((fallos + $(attr failures)))
+            errores=$((errores + $(attr errors)))
+            omitidas=$((omitidas + $(attr skipped)))
+          done
+          {
+            echo "## Resultado de CI"
+            echo
+            if [ ${#reportes[@]} -eq 0 ]; then
+              echo "No se ejecutaron pruebas."
+            else
+              estado="✅"; [ $((fallos + errores)) -gt 0 ] && estado="❌"
+              echo "| Pruebas | Correctas | Fallidas | Con error | Omitidas |"
+              echo "|---|---|---|---|---|"
+              echo "| $estado $total | $((total - fallos - errores - omitidas)) | $fallos | $errores | $omitidas |"
+            fi
+            # Cobertura de líneas (JaCoCo), si el proyecto la genera
+            for csv in target/site/jacoco/jacoco.csv build/reports/jacoco/test/jacocoTestReport.csv; do
+              if [ -f "$csv" ]; then
+                awk -F, 'NR>1 {m+=$8; c+=$9} END {if (m+c>0) printf "\n**Cobertura de líneas:** %.1f%% (%d de %d)\n", 100*c/(m+c), c, m+c}' "$csv"
+              fi
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Guardar reportes de pruebas y cobertura
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: reportes-ci
+          path: |
+            target/surefire-reports/
+            target/site/jacoco/
+            build/reports/
+            build/test-results/
+          if-no-files-found: ignore
+          retention-days: 14
+
+  deploy:
+    name: CD (desplegar en EC2)
+    needs: ci
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    # Evita dos despliegues simultáneos del mismo microservicio
+    concurrency:
+      group: deploy-ec2-${{ needs.ci.outputs.container }}
+      cancel-in-progress: false
+    env:
+      NAME: ${{ needs.ci.outputs.container }}
+      APP_PORT_REAL: ${{ needs.ci.outputs.app_port }}
+      HOST_PORT_REAL: ${{ needs.ci.outputs.host_port }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      # GHCR exige el nombre de la imagen en minúsculas
+      - name: Calcular nombre de imagen
+        run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+
+      - name: Generar Dockerfile si el proyecto no tiene
+        if: hashFiles('Dockerfile') == ''
+        env:
+          TOOL: ${{ needs.ci.outputs.tool }}
+          JAVA: ${{ needs.ci.outputs.java }}
+        run: |
+          if [ "$TOOL" = maven ]; then
+            build_stage="FROM maven:3.9-eclipse-temurin-$JAVA AS build
+          WORKDIR /src
+          COPY . .
+          RUN mvn -B -q clean package -DskipTests && mkdir /out && cp target/*.jar /out/app.jar"
+          else
+            build_stage="FROM eclipse-temurin:$JAVA-jdk AS build
+          WORKDIR /src
+          COPY . .
+          RUN chmod +x gradlew && ./gradlew -q bootJar -x test && rm -f build/libs/*-plain.jar && mkdir /out && cp build/libs/*.jar /out/app.jar"
+          fi
+          cat > Dockerfile <<EOF
+          $build_stage
+
+          FROM eclipse-temurin:$JAVA-jre
+          WORKDIR /app
+          RUN groupadd --system spring && useradd --system --gid spring spring
+          USER spring:spring
+          COPY --from=build /out/app.jar app.jar
+          EXPOSE $APP_PORT_REAL
+          ENTRYPOINT ["java", "-jar", "/app/app.jar"]
+          EOF
+          echo "Dockerfile generado:"; cat Dockerfile
+
+      - name: Login en GHCR
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+
+      - name: Build y push de la imagen
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: .
+          push: true
+          tags: |
+            ${{ env.IMAGE }}:${{ github.sha }}
+            ${{ env.IMAGE }}:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Configurar SSH
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
+          EC2_HOST_KEY: ${{ secrets.EC2_HOST_KEY }}
+        run: |
+          if [ -z "$EC2_HOST_KEY" ]; then
+            echo "::error::Falta el secret EC2_HOST_KEY (en la EC2: cat /etc/ssh/ssh_host_ed25519_key.pub)"
+            exit 1
+          fi
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$EC2_SSH_KEY" > ~/.ssh/ec2_key
+          chmod 600 ~/.ssh/ec2_key
+          # Solo se acepta el servidor cuya clave coincide con EC2_HOST_KEY.
+          # El alias hace que la verificación no dependa de la IP, que puede cambiar.
+          printf 'ec2-app %s\n' "$EC2_HOST_KEY" > ~/.ssh/known_hosts
+          # Si la EC2 no responde, falla en segundos en vez de quedarse colgado
+          printf '%s\n' 'Host *' \
+            '  HostKeyAlias ec2-app' \
+            '  StrictHostKeyChecking yes' \
+            '  ConnectTimeout 15' \
+            '  ServerAliveInterval 15' \
+            '  ServerAliveCountMax 4' > ~/.ssh/config
+
+      # El token viaja por stdin, no queda en la línea de comandos de la EC2
+      - name: Login de la EC2 en GHCR
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USER: ${{ secrets.EC2_USER }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          printf '%s' "$GHCR_TOKEN" | ssh -i ~/.ssh/ec2_key "$EC2_USER@$EC2_HOST" \
+            "free -h; timeout 60 sudo docker login ghcr.io -u '$GITHUB_ACTOR' --password-stdin" \
+            || { echo "::error::La EC2 no completó el login en 60 s: revisa si está sin memoria (free -h) o si Docker está activo"; exit 1; }
+
+      # Primero las variables públicas y después las secretas: si una clave se repite, gana la secreta.
+      # Viajan por stdin a un archivo solo legible por el usuario.
+      - name: Enviar variables de entorno de la app
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USER: ${{ secrets.EC2_USER }}
+          APP_ENV: ${{ secrets.APP_ENV }}
+        run: |
+          printf '%s\n%s\n' "$APP_VARS" "$APP_ENV" | ssh -i ~/.ssh/ec2_key "$EC2_USER@$EC2_HOST" \
+            "umask 077 && cat > ~/$NAME.env"
+
+      - name: Desplegar contenedor
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USER: ${{ secrets.EC2_USER }}
+        run: |
+          ssh -i ~/.ssh/ec2_key "$EC2_USER@$EC2_HOST" \
+            "IMAGE='$IMAGE:$GITHUB_SHA' NAME='$NAME' APP_PORT='$APP_PORT_REAL' HOST_PORT='$HOST_PORT_REAL' \
+             HEALTH_PATH='$HEALTH_PATH' HEALTH_TIMEOUT='$HEALTH_TIMEOUT' NETWORK='$DOCKER_NETWORK' \
+             MEMORY='$MEMORY_LIMIT' JAVA_OPTS='$JAVA_OPTS' bash -s" <<'EOF'
+          set -euo pipefail
+
+          # Funciona aunque el usuario SSH no esté en el grupo docker
+          docker() { sudo docker "$@"; }
+
+          docker pull "$IMAGE"
+          docker logout ghcr.io
+
+          existe() { docker container inspect "$1" >/dev/null 2>&1; }
+          OLD="$NAME-anterior"
+
+          # Si la nueva versión falla: muestra sus logs, la elimina y restaura la anterior
+          fallar() {
+            echo "::error::$1"
+            echo "----- Últimos logs del contenedor nuevo -----"
+            docker logs --tail 80 "$NAME" 2>&1 || true
+            docker rm -f "$NAME" >/dev/null 2>&1 || true
+            if existe "$OLD"; then
+              docker rename "$OLD" "$NAME"
+              docker start "$NAME" >/dev/null
+              echo "::warning::Se restauró la versión anterior de $NAME"
+            fi
+            exit 1
+          }
+
+          # Restos de un despliegue interrumpido: si solo quedó la copia anterior,
+          # se recupera como contenedor actual; si están las dos, sobra la copia
+          if existe "$OLD"; then
+            if existe "$NAME"; then
+              docker rm -f "$OLD" >/dev/null
+            else
+              echo "Recuperando $OLD de un despliegue interrumpido"
+              docker rename "$OLD" "$NAME"
+            fi
+          fi
+
+          # Baja el contenedor actual pero lo conserva para poder volver a él
+          if existe "$NAME"; then
+            echo "Bajando contenedor actual $NAME (se guarda como $OLD)"
+            docker stop "$NAME" >/dev/null
+            docker rename "$NAME" "$OLD"
+          fi
+
+          opts=()
+          if [ -n "$NETWORK" ]; then
+            docker network inspect "$NETWORK" >/dev/null 2>&1 || docker network create "$NETWORK"
+            opts+=(--network "$NETWORK")
+          fi
+          if [ -n "$MEMORY" ]; then
+            opts+=(--memory "$MEMORY")
+          fi
+          if [ -n "$JAVA_OPTS" ]; then
+            opts+=(-e "JAVA_TOOL_OPTIONS=$JAVA_OPTS")
+          fi
+
+          echo "Desplegando $IMAGE como $NAME en el puerto $HOST_PORT (red: ${NETWORK:-por defecto})"
+          docker run -d \
+            --name "$NAME" \
+            --restart unless-stopped \
+            -p "$HOST_PORT:$APP_PORT" \
+            --env-file "$HOME/$NAME.env" \
+            ${opts[@]+"${opts[@]}"} \
+            "$IMAGE" >/dev/null || fallar "No se pudo arrancar el contenedor nuevo"
+
+          # Con HEALTH_PATH se exige respuesta 2xx/3xx; sin él, cualquier respuesta HTTP vale
+          url="http://localhost:$HOST_PORT${HEALTH_PATH:-/}"
+          intentos=$(( ${HEALTH_TIMEOUT:-120} / 2 ))
+
+          for i in $(seq 1 "$intentos"); do
+            # Si Docker ya tuvo que reiniciarlo, la app se está cayendo al arrancar
+            if [ "$(docker inspect -f '{{.RestartCount}}' "$NAME")" != "0" ]; then
+              fallar "La app se cae al arrancar (el contenedor se reinició)"
+            fi
+            code=$(curl -s -o /dev/null -w '%{http_code}' "$url" 2>/dev/null || true)
+            if [ "$code" != "000" ] && { [ -z "$HEALTH_PATH" ] || [ "$code" -lt 400 ]; }; then
+              echo "App arriba: $url -> HTTP $code"
+              docker ps --filter "name=^$NAME\$"
+              if existe "$OLD"; then docker rm "$OLD" >/dev/null; fi
+              # Conserva las imágenes de la última semana para poder volver atrás a mano
+              docker image prune -af --filter "until=168h" >/dev/null
+              exit 0
+            fi
+            sleep 2
+          done
+
+          fallar "La app no respondió en ${HEALTH_TIMEOUT:-120} segundos ($url)"
+          EOF
