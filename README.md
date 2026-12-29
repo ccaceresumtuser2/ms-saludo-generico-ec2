@@ -17,11 +17,24 @@ API REST con Spring Boot 4 y Java 21 que expone un saludo y el CRUD de empleados
 | POST | `/api/productos` | Crea un producto |
 | PUT | `/api/productos/{id}` | Actualiza un producto |
 | DELETE | `/api/productos/{id}` | Elimina un producto |
-| GET | `/api/carros` | Lista los carros |
+| GET | `/api/carros` | Lista los carros (acepta filtros opcionales, ver abajo) |
 | GET | `/api/carros/{id}` | Busca un carro |
 | POST | `/api/carros` | Crea un carro |
 | PUT | `/api/carros/{id}` | Actualiza un carro |
 | DELETE | `/api/carros/{id}` | Elimina un carro |
+
+### Filtros de carros
+
+`GET /api/carros` acepta estos parámetros de consulta, todos opcionales y combinables:
+
+| Parámetro | Filtra | Ejemplo |
+|---|---|---|
+| `marca`, `modelo`, `color` | Texto parcial, sin distinguir mayúsculas | `marca=toyota` |
+| `anioMin`, `anioMax` | Rango de año (incluye los extremos) | `anioMin=2021&anioMax=2024` |
+| `precioMin`, `precioMax` | Rango de precio | `precioMax=100000000` |
+| `kilometrajeMax` | Kilometraje máximo | `kilometrajeMax=50000` |
+
+Ejemplo: `/api/carros?marca=toyota&anioMin=2021&precioMax=100000000`. Responde `400` si un mínimo es mayor que su máximo o si un valor numérico no es un número.
 
 Respuestas de error: `400` si los datos no pasan la validación, `404` si el id no existe y `409` si se viola una restricción de la base (por ejemplo, un email de empleado repetido).
 

@@ -68,6 +68,43 @@ class CarroIntegrationTest {
                 .andExpect(status().isNotFound());
     }
 
+    private void crear(String marca, int anio, String color, String placa, long precio, int km) throws Exception {
+        String cuerpo = """
+                {"marca":"%s","modelo":"M","anio":%d,"color":"%s",
+                 "placa":"%s","precio":%d,"kilometraje":%d}
+                """.formatted(marca, anio, color, placa, precio, km);
+        mvc.perform(post(URL).contentType(MediaType.APPLICATION_JSON).content(cuerpo))
+                .andExpect(status().isCreated());
+    }
+
+    @Test
+    void filtrarCarrosPorTextoYRangos() throws Exception {
+        crear("Toyota", 2022, "Blanco", "FT0001", 95000000, 25000);
+        crear("Toyota", 2018, "Negro", "FT0002", 45000000, 90000);
+        crear("Mazda", 2023, "Blanco", "FT0003", 135000000, 12000);
+
+        // Texto parcial y sin distinguir mayúsculas
+        mvc.perform(get(URL).param("marca", "toYO"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$[?(@.placa == 'FT0001')]").exists())
+                .andExpect(jsonPath("$[?(@.placa == 'FT0002')]").exists())
+                .andExpect(jsonPath("$[?(@.placa == 'FT0003')]").doesNotExist());
+
+        // Varios filtros a la vez: marca + año mínimo + precio máximo
+        mvc.perform(get(URL).param("marca", "toyota").param("anioMin", "2020").param("precioMax", "100000000"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$[?(@.placa =~ /FT.*/)].placa").value(org.hamcrest.Matchers.contains("FT0001")));
+
+        // Color y kilometraje máximo
+        mvc.perform(get(URL).param("color", "blanco").param("kilometrajeMax", "20000"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$[?(@.placa =~ /FT.*/)].placa").value(org.hamcrest.Matchers.contains("FT0003")));
+
+        // Mínimo mayor que máximo
+        mvc.perform(get(URL).param("anioMin", "2024").param("anioMax", "2020"))
+                .andExpect(status().isBadRequest());
+    }
+
     @Test
     void crearConDatosInvalidosResponde400() throws Exception {
         mvc.perform(post(URL).contentType(MediaType.APPLICATION_JSON).content(json("", -5)))
